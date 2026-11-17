@@ -22,6 +22,9 @@ from sqlalchemy.sql.dml import Delete as GenericDelete
 
 from backend.services.simulation.services import eod_service as eod
 from backend.services.simulation.services import fund_snapshot_service as fss
+from backend.services.simulation.services.daily_snapshot_service import (
+    SimulationDailySnapshotService,
+)
 from backend.services.simulation.services.fund_snapshot_service import (
     SimulationFundSnapshotService as Svc,
 )
@@ -287,8 +290,6 @@ def test_periodic_where_guard_preserves_eod_on_race(monkeypatch):
     }
     session = _patch_common(monkeypatch, db)
     # 绕过跳过检查，直接对 EOD 行执行周期口径 upsert（模拟极小竞态窗口）
-    import datetime
-
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
     from backend.services.simulation.models.fund_snapshot import SimulationFundSnapshot
@@ -419,3 +420,83 @@ def test_eod_no_global_skip_uses_per_account_completion():
     assert "upsert_eod_snapshot" in source
     assert "lock_slot" in source
     assert "capture_all" not in source
+
+
+def test_daily_snapshot_uses_eod_today_pnl():
+    """EOD 日账必须写当日盈亏，不能用缺省 0 覆盖。"""
+    db = FakeDB()
+    session = FakeSession(db)
+    svc = SimulationDailySnapshotService(session)
+    asyncio.run(
+        svc.replace_daily_snapshot(
+            tenant_id="default",
+            user_id="1",
+            account_id="sim:default:1",
+            snapshot_date=TRADE_DATE,
+            account_payload={
+                "total_asset": 9900.0,
+                "cash": 9900.0,
+                "initial_equity": 10000.0,
+                "today_pnl": -100.0,
+                "total_pnl": -100.0,
+                "baseline": {
+                    "initial_equity": 10000.0,
+                    "day_open_equity": 10000.0,
+                },
+            },
+            positions={},
+        )
+    )
+    row = db.acct_daily[("default", "1", TRADE_DATE)]
+    assert row["daily_pnl"] == -100.0
+    assert row["total_pnl"] == -100.0
+
+
+def test_daily_snapshot_derives_pnl_from_baseline_day_open():
+    """payload 未显式给 today_pnl 时，用 baseline.day_open_equity 推导。"""
+    db = FakeDB()
+    session = FakeSession(db)
+    svc = SimulationDailySnapshotService(session)
+    asyncio.run(
+        svc.replace_daily_snapshot(
+            tenant_id="default",
+            user_id="1",
+            account_id="sim:default:1",
+            snapshot_date=TRADE_DATE,
+            account_payload={
+                "total_asset": 9900.0,
+                "cash": 9900.0,
+                "initial_equity": 10000.0,
+                "baseline": {
+                    "initial_equity": 10000.0,
+                    "day_open_equity": 10100.0,
+                },
+            },
+            positions={},
+        )
+    )
+    row = db.acct_daily[("default", "1", TRADE_DATE)]
+    assert row["daily_pnl"] == -200.0
+
+
+def test_eod_fund_snapshot_uses_shared_day_open():
+    """EOD 资金快照与日账共用同一个 day_open，避免两处各算一次。"""
+    db = FakeDB()
+    session = FakeSession(db)
+    asyncio.run(
+        eod._write_eod_fund_snapshot(
+            session,
+            tenant_id="default",
+            user_id="1",
+            trade_date=TRADE_DATE,
+            cash=9900.0,
+            long_mv=0.0,
+            short_mv=0.0,
+            total_asset=9900.0,
+            initial_equity=10000.0,
+            day_open_equity=10100.0,
+        )
+    )
+    fund = db.fund[("default", "1", TRADE_DATE)]
+    assert fund["today_pnl"] == -200.0
+    assert fund["total_pnl"] == -100.0

@@ -57,12 +57,26 @@ class SimulationDailySnapshotService:
             )
             or 0.0
         )
+        baseline = (
+            account_payload.get("baseline")
+            if isinstance(account_payload.get("baseline"), dict)
+            else {}
+        )
+        day_open_equity = float(
+            account_payload.get("day_open_equity")
+            or baseline.get("day_open_equity")
+            or initial_equity
+            or 0.0
+        )
         total_pnl = float(
             account_payload.get("total_pnl") or (total_asset - initial_equity)
         )
-        daily_pnl = float(
-            account_payload.get("today_pnl") or account_payload.get("daily_pnl") or 0.0
-        )
+        today_pnl = account_payload.get("today_pnl")
+        if today_pnl is None:
+            today_pnl = account_payload.get("daily_pnl")
+        if today_pnl is None:
+            today_pnl = total_asset - day_open_equity
+        daily_pnl = float(today_pnl or 0.0)
         cash = float(account_payload.get("cash") or 0.0)
         available_cash = float(account_payload.get("available_cash") or cash)
         short_market_value = float(account_payload.get("short_market_value") or 0.0)

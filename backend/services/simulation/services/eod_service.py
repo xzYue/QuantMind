@@ -239,6 +239,24 @@ async def _eod_position_snapshot_exists(
         return False
 
 
+async def _resolve_eod_day_open_equity(
+    *,
+    tenant_id: str,
+    user_id: str,
+    trade_date: date,
+    initial_equity: float,
+) -> float:
+    """EOD 日初权益：取上一日终资金快照，缺失时回退初始资金。"""
+    initial = float(initial_equity or 0.0)
+    try:
+        baselines = await SimulationFundSnapshotService.get_baselines(
+            tenant_id, str(user_id), Decimal(str(initial)), as_of=trade_date
+        )
+        return float(baselines.get("day_open_equity") or initial)
+    except Exception:  # noqa: BLE001 - 日初基线失败不能阻断 EOD 结算
+        return initial
+
+
 async def _write_eod_fund_snapshot(
     session,
     *,
@@ -250,6 +268,7 @@ async def _write_eod_fund_snapshot(
     short_mv: float,
     total_asset: float,
     initial_equity: float,
+    day_open_equity: float | None = None,
 ) -> None:
     """用 EOD 同一份重估写资金快照（与 replace_daily_snapshot 同一事务）。
 
@@ -262,13 +281,15 @@ async def _write_eod_fund_snapshot(
         total = round(float(total_asset or 0.0), 4)
         if initial <= 0:
             initial = total
-        try:
-            baselines = await SimulationFundSnapshotService.get_baselines(
-                tenant_id, str(user_id), Decimal(str(initial)), as_of=trade_date
+        if day_open_equity is None:
+            day_open = await _resolve_eod_day_open_equity(
+                tenant_id=tenant_id,
+                user_id=str(user_id),
+                trade_date=trade_date,
+                initial_equity=initial,
             )
-            day_open = float(baselines.get("day_open_equity") or initial)
-        except Exception:
-            day_open = initial
+        else:
+            day_open = float(day_open_equity)
         await SimulationFundSnapshotService.upsert_eod_snapshot(
             session,
             tenant_id=tenant_id,
@@ -571,6 +592,34 @@ async def _execute_eod(trade_date: date) -> bool:
                         source="eod_remarking",
                         short_proceeds=short_proceeds,
                     )
+                    initial_equity = float(
+                        getattr(projection_account, "initial_equity", 0.0) or 0.0
+                    )
+                    if initial_equity <= 0:
+                        # 与 _write_eod_fund_snapshot 的兜底一致：无初始资金
+                        # 记录时以当前权益为初始，避免把全部资产算成当日盈亏。
+                        initial_equity = total_asset
+                        account_payload["initial_equity"] = initial_equity
+                        if isinstance(account_payload.get("baseline"), dict):
+                            account_payload["baseline"]["initial_equity"] = (
+                                initial_equity
+                            )
+                    day_open_equity = await _resolve_eod_day_open_equity(
+                        tenant_id=account.tenant_id,
+                        user_id=str(account.user_id),
+                        trade_date=trade_date,
+                        initial_equity=initial_equity,
+                    )
+                    # 日账与资金快照必须同口径：build_cache_payload 不知道上一
+                    # 日终权益，若只靠它会把 daily_pnl 写成 0（或总盈亏）。
+                    eod_today_pnl = round(total_asset - day_open_equity, 4)
+                    account_payload["today_pnl"] = eod_today_pnl
+                    account_payload["daily_pnl"] = eod_today_pnl
+                    account_payload["day_open_equity"] = day_open_equity
+                    if isinstance(account_payload.get("baseline"), dict):
+                        account_payload["baseline"]["day_open_equity"] = (
+                            day_open_equity
+                        )
 
                     # slot 锁 + 锁后重查：EOD/EOD 重跑与周期采集共用同一把锁，
                     # 逐账户判定完成态，不再按“该日有任意资金快照”全局跳过
@@ -615,10 +664,8 @@ async def _execute_eod(trade_date: date) -> bool:
                             long_mv=long_mv,
                             short_mv=short_mv,
                             total_asset=total_asset,
-                            initial_equity=float(
-                                getattr(projection_account, "initial_equity", 0.0)
-                                or 0.0
-                            ),
+                            initial_equity=initial_equity,
+                            day_open_equity=day_open_equity,
                         )
 
                     await asyncio.to_thread(
