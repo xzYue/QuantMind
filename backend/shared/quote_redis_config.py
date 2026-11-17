@@ -47,6 +47,47 @@ def remote_quote_redis_db() -> int:
         return DEFAULT_REMOTE_QUOTE_REDIS_DB
 
 
+# ---- 模拟盘本地行情桥 -------------------------------------------------
+# 未设置 SIM_QUOTE_REDIS_HOST 时回落到远端行情库，保持旧行为。
+# 一旦设置了 host（例如 redis），就使用独立的本地行情连接，默认无密码。
+
+def sim_quote_redis_local_enabled() -> bool:
+    return bool((os.getenv("SIM_QUOTE_REDIS_HOST") or "").strip())
+
+
+def sim_quote_redis_host() -> str:
+    if sim_quote_redis_local_enabled():
+        return (os.getenv("SIM_QUOTE_REDIS_HOST") or "").strip()
+    return remote_quote_redis_host()
+
+
+def sim_quote_redis_port() -> int:
+    if not sim_quote_redis_local_enabled():
+        return remote_quote_redis_port()
+    raw = (os.getenv("SIM_QUOTE_REDIS_PORT") or "").strip()
+    try:
+        return int(raw) if raw else 6379
+    except ValueError:
+        return 6379
+
+
+def sim_quote_redis_password() -> str | None:
+    if not sim_quote_redis_local_enabled():
+        return remote_quote_redis_password()
+    value = (os.getenv("SIM_QUOTE_REDIS_PASSWORD") or "").strip()
+    return value or None
+
+
+def sim_quote_redis_db() -> int:
+    if not sim_quote_redis_local_enabled():
+        return remote_quote_redis_db()
+    raw = (os.getenv("SIM_QUOTE_REDIS_DB") or "").strip()
+    try:
+        return int(raw) if raw else 3
+    except ValueError:
+        return 3
+
+
 def sim_redis_quote_max_age_sec() -> int:
     raw = (os.getenv("SIM_REDIS_QUOTE_MAX_AGE_SEC") or "").strip()
     try:

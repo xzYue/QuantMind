@@ -21,21 +21,22 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 SERIES_KEY_PREFIX = "market:series:"
+SNAPSHOT_KEY_PREFIX = "market:snapshot:"
 
 
 def _env() -> tuple[str | None, int, str | None, int]:
     from backend.shared.quote_redis_config import (
-        remote_quote_redis_db,
-        remote_quote_redis_host,
-        remote_quote_redis_password,
-        remote_quote_redis_port,
+        sim_quote_redis_db,
+        sim_quote_redis_host,
+        sim_quote_redis_password,
+        sim_quote_redis_port,
     )
 
     return (
-        remote_quote_redis_host(),
-        remote_quote_redis_port(),
-        remote_quote_redis_password(),
-        remote_quote_redis_db(),
+        sim_quote_redis_host(),
+        sim_quote_redis_port(),
+        sim_quote_redis_password(),
+        sim_quote_redis_db(),
     )
 
 
@@ -60,6 +61,17 @@ def series_key_for(symbol: str) -> str | None:
     else:
         return None
     return f"{SERIES_KEY_PREFIX}{normalized}"
+
+
+def snapshot_key_for(symbol: str) -> str | None:
+    """Convert a symbol to its canonical suffix snapshot hash key.
+
+    后缀正典：600036.SH -> market:snapshot:600036.SH。
+    """
+    series_key = series_key_for(symbol)
+    if not series_key:
+        return None
+    return SNAPSHOT_KEY_PREFIX + series_key.removeprefix(SERIES_KEY_PREFIX)
 
 
 def legacy_series_key_for(symbol: str) -> str | None:

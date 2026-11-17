@@ -126,6 +126,11 @@ services:
       - REMOTE_QUOTE_REDIS_PORT=${REMOTE_QUOTE_REDIS_PORT:-6379}
       - REMOTE_QUOTE_REDIS_PASSWORD=${REMOTE_QUOTE_REDIS_PASSWORD:-quantmind2026}
       - REMOTE_QUOTE_REDIS_DB=${REMOTE_QUOTE_REDIS_DB:-3}
+      # 模拟盘专用行情源：留空沿用上面的远端行情库；设为 redis 时改读本地行情桥
+      - SIM_QUOTE_REDIS_HOST=${SIM_QUOTE_REDIS_HOST:-}
+      - SIM_QUOTE_REDIS_PORT=${SIM_QUOTE_REDIS_PORT:-6379}
+      - SIM_QUOTE_REDIS_PASSWORD=${SIM_QUOTE_REDIS_PASSWORD:-}
+      - SIM_QUOTE_REDIS_DB=${SIM_QUOTE_REDIS_DB:-3}
       - SIM_REDIS_QUOTE_MAX_AGE_SEC=${SIM_REDIS_QUOTE_MAX_AGE_SEC:-300}
       - SIM_LIQUIDITY_WINDOW_SEC=${SIM_LIQUIDITY_WINDOW_SEC:-60}
       - SIMULATION_MAX_PARTICIPATION_RATE=${SIMULATION_MAX_PARTICIPATION_RATE:-0.10}
@@ -373,6 +378,96 @@ services:
     #         - driver: nvidia
     #           count: all
     #           capabilities: [gpu]
+    restart: unless-stopped
+    networks:
+      - quantmind-net
+
+  # 3.5 模拟盘本地行情桥（Futu 优先，无权限时腾讯兜底）
+  # 写本地 Redis DB3 的 market:series / market:snapshot，供模拟撮合与风控读取。
+  quote-bridge:
+    image: quantmind-oss:latest
+    platform: linux/amd64
+    container_name: quantmind-quote-bridge
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONPATH=/app
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=${DB_NAME:-quantmind}
+      - DB_USER=${DB_USER:-quantmind}
+      - DB_PASSWORD=${DB_PASSWORD:-quantmind2026}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=
+      - QUOTE_BRIDGE_REDIS_HOST=redis
+      - QUOTE_BRIDGE_REDIS_PORT=6379
+      - QUOTE_BRIDGE_REDIS_PASSWORD=
+      - QUOTE_BRIDGE_REDIS_DB=3
+      - QUOTE_BRIDGE_RISK_DB=2
+      - QUOTE_BRIDGE_PROVIDERS=${QUOTE_BRIDGE_PROVIDERS:-futu,tencent}
+      - QUOTE_BRIDGE_SIGNAL_TOP_N=${QUOTE_BRIDGE_SIGNAL_TOP_N:-200}
+      - QUOTE_BRIDGE_INTERVAL_SEC=${QUOTE_BRIDGE_INTERVAL_SEC:-5}
+      - QUOTE_BRIDGE_SYMBOLS=${QUOTE_BRIDGE_SYMBOLS:-}
+      - FUTU_HOST=${FUTU_HOST:-host.docker.internal}
+      - FUTU_PORT=${FUTU_PORT:-11111}
+    volumes:
+      - ./backend:/app/backend:ro
+    command: ["python3", "-m", "backend.services.simulation.services.quote_bridge", "--loop"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 该容器不提供 8000/health，禁用镜像继承的 HTTP 健康检查，避免被误判 unhealthy
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    networks:
+      - quantmind-net
+
+  # 3.6 Tushare 日线补数（ModelScope 按周批次发布时补齐每个交易日）
+  # 只补本地 daily_unadjusted 缺失分区；ModelScope 已发布的日期会自动跳过。
+  tushare-backfill:
+    image: quantmind-oss:latest
+    platform: linux/amd64
+    container_name: quantmind-tushare-backfill
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONPATH=/app
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - TUSHARE_TOKEN=${TUSHARE_TOKEN:-}
+      - QM_QUANTDB_DATA_DIR=/data/quantdb
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=${DB_NAME:-quantmind}
+      - DB_USER=${DB_USER:-quantmind}
+      - DB_PASSWORD=${DB_PASSWORD:-quantmind2026}
+    volumes:
+      - ./backend:/app/backend:ro
+      - ./data:/data
+    command:
+      - bash
+      - -lc
+      - |
+        if [ -z "$$TUSHARE_TOKEN" ]; then
+          echo "TUSHARE_TOKEN not configured; tushare-backfill idle"
+          while true; do sleep 3600; done
+        fi
+        while true; do
+          python3 backend/scripts/tushare_daily_backfill.py --refresh-pg --audit-dir /data/tushare_backfill_audit || true
+          sleep 1800
+        done
+    # 该容器不提供 8000/health，禁用镜像继承的 HTTP 健康检查
+    healthcheck:
+      disable: true
     restart: unless-stopped
     networks:
       - quantmind-net

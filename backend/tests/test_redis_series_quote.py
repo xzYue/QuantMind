@@ -17,6 +17,7 @@ from backend.services.simulation.services.redis_series_quote import (
     legacy_series_key_for,
     parse_series_member,
     series_key_for,
+    snapshot_key_for,
 )
 
 
@@ -27,6 +28,12 @@ def test_series_key_uses_suffix_format():
     assert series_key_for("HK00700") == "market:series:HK00700"
     assert series_key_for("AAPL") == "market:series:AAPL"
     assert series_key_for("not-a-code-!!!") is None
+
+
+def test_snapshot_key_uses_suffix_format():
+    assert snapshot_key_for("600036.SH") == "market:snapshot:600036.SH"
+    assert snapshot_key_for("SH600036") == "market:snapshot:600036.SH"
+    assert snapshot_key_for("not-a-code-!!!") is None
 
 
 def test_legacy_series_key_for_old_prefix_compat():
