@@ -382,8 +382,9 @@ services:
     networks:
       - quantmind-net
 
-  # 3.5 模拟盘本地行情桥（Futu 优先，无权限时腾讯兜底）
+  # 3.5 模拟盘本地行情桥（腾讯优先，新浪兜底；不连接 Futu/OpenD）
   # 写本地 Redis DB3 的 market:series / market:snapshot，供模拟撮合与风控读取。
+  # Futu OpenD 仅供 baizequant 的 broker_service_futu 交易使用，本容器不访问。
   quote-bridge:
     image: quantmind-oss:latest
     platform: linux/amd64
@@ -410,17 +411,13 @@ services:
       - QUOTE_BRIDGE_REDIS_PASSWORD=
       - QUOTE_BRIDGE_REDIS_DB=3
       - QUOTE_BRIDGE_RISK_DB=2
-      - QUOTE_BRIDGE_PROVIDERS=${QUOTE_BRIDGE_PROVIDERS:-futu,tencent}
+      - QUOTE_BRIDGE_PROVIDERS=${QUOTE_BRIDGE_PROVIDERS:-tencent,sina}
       - QUOTE_BRIDGE_SIGNAL_TOP_N=${QUOTE_BRIDGE_SIGNAL_TOP_N:-200}
       - QUOTE_BRIDGE_INTERVAL_SEC=${QUOTE_BRIDGE_INTERVAL_SEC:-5}
       - QUOTE_BRIDGE_SYMBOLS=${QUOTE_BRIDGE_SYMBOLS:-}
-      - FUTU_HOST=${FUTU_HOST:-host.docker.internal}
-      - FUTU_PORT=${FUTU_PORT:-11111}
     volumes:
       - ./backend:/app/backend:ro
     command: ["python3", "-m", "backend.services.simulation.services.quote_bridge", "--loop"]
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     # 该容器不提供 8000/health，禁用镜像继承的 HTTP 健康检查，避免被误判 unhealthy
     healthcheck:
       disable: true

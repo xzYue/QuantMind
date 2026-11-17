@@ -1,11 +1,14 @@
 """Local real-time quote bridge for QuantMind simulation.
 
-The public quote Redis (quantmindai.cn db3) is not always reachable and the
-Futu OpenD on this host currently has no A-share quote permission.  This
+The public quote Redis (quantmindai.cn db3) is not always reachable.  This
 bridge discovers the symbols the simulation actually needs (open positions +
-the latest model signal top-N), fetches quotes from Futu when permitted and
-Tencent otherwise, and writes the *same* `market:series` / `market:snapshot`
-contract into local Redis.
+the latest model signal top-N), fetches quotes from Tencent, with Sina as a
+fallback, and writes the *same* `market:series` / `market:snapshot` contract
+into local Redis.
+
+It deliberately has no Futu/OpenD dependency: baizequant's
+broker_service_futu owns that connection and must not be disturbed by the
+simulation quote bridge.
 
 Writes:
     db3: simulation reader (SIM_QUOTE_REDIS_* points here)
@@ -20,7 +23,6 @@ import logging
 import os
 import re
 import signal
-import sys
 import time
 import urllib.parse
 import urllib.request
@@ -44,7 +46,13 @@ _TENCENT_HEADERS = {
     "Referer": "http://finance.sina.com.cn",
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
 }
+_SINA_URL = "http://hq.sinajs.cn/list="
+_SINA_HEADERS = {
+    "Referer": "http://finance.sina.com.cn",
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+}
 _A_SHARE_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$")
+_KNOWN_PROVIDERS = ("tencent", "sina")
 
 
 @dataclass
@@ -110,16 +118,19 @@ def _exchange_prefix(symbol: str) -> str | None:
     return normalized[-2:].lower()
 
 
-def _to_futu(symbol: str) -> str | None:
+def _to_sina(symbol: str) -> str | None:
     normalized = StockCodeUtil.normalize(symbol)
     if not _A_SHARE_RE.match(normalized):
         return None
     code, exchange = normalized.split(".")
-    return f"{exchange}.{code}"
+    return f"{exchange.lower()}{code}"
 
 
-class ProviderUnavailable(RuntimeError):
-    pass
+def _from_sina_code(code: str) -> str | None:
+    match = re.fullmatch(r"(sh|sz|bj)(\d{6})", code or "")
+    if not match:
+        return None
+    return StockCodeUtil.normalize(f"{match.group(2)}.{match.group(1).upper()}")
 
 
 class TencentProvider:
@@ -173,74 +184,50 @@ class TencentProvider:
         return out
 
 
-class FutuProvider:
-    name = "futu"
-
-    def __init__(self, host: str, port: int) -> None:
-        self.host = host
-        self.port = port
-        self._ctx: Any | None = None
-        self._disabled_until = 0.0
-
-    def _context(self) -> Any:
-        if self._ctx is not None:
-            return self._ctx
-        try:
-            from futu import OpenQuoteContext
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderUnavailable(f"futu import failed: {exc}") from exc
-        self._ctx = OpenQuoteContext(host=self.host, port=self.port)
-        return self._ctx
-
-    def close(self) -> None:
-        if self._ctx is not None:
-            try:
-                self._ctx.close()
-            except Exception:
-                pass
-            self._ctx = None
+class SinaProvider:
+    name = "sina"
 
     def fetch(self, symbols: list[str]) -> dict[str, Quote]:
-        if time.time() < self._disabled_until:
-            raise ProviderUnavailable("futu temporarily disabled after permission error")
-        futu_symbols = [_to_futu(symbol) for symbol in symbols]
-        futu_symbols = [item for item in futu_symbols if item]
-        if not futu_symbols:
-            return {}
-        try:
-            from futu import RET_OK
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderUnavailable(f"futu import failed: {exc}") from exc
-        ret, data = self._context().get_market_snapshot(futu_symbols)
-        if ret != RET_OK:
-            message = str(data)
-            if "权限" in message or "订阅" in message or "permission" in message.lower():
-                self._disabled_until = time.time() + 600
-            raise ProviderUnavailable(f"futu snapshot failed: {message[:200]}")
+        codes = [_to_sina(symbol) for symbol in symbols]
+        codes = [item for item in codes if item]
+        quotes: dict[str, Quote] = {}
+        for start in range(0, len(codes), 60):
+            quotes.update(self._fetch_batch(codes[start : start + 60]))
+        return quotes
+
+    def _fetch_batch(self, codes: list[str]) -> dict[str, Quote]:
+        query = ",".join(codes)
+        req = urllib.request.Request(
+            _SINA_URL + urllib.parse.quote(query, safe=","),
+            headers=_SINA_HEADERS,
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            body = resp.read().decode("gbk", "ignore")
         out: dict[str, Quote] = {}
-        for _, row in data.iterrows():
-            code = str(row.get("code") or "")
-            if "." not in code:
+        for line in body.splitlines():
+            line = line.strip()
+            if not line.startswith("var hq_str_") or '="' not in line:
                 continue
-            exchange, raw = code.split(".", 1)
-            symbol = StockCodeUtil.normalize(f"{raw}.{exchange}")
-            price = _f(row.get("last_price"))
-            if not symbol or price is None or price <= 0:
+            head, raw = line.split('="', 1)
+            symbol = _from_sina_code(head.removeprefix("var hq_str_"))
+            fields = raw.rstrip('";').split(",")
+            if not symbol or len(fields) < 32:
                 continue
-            ts = _parse_futu_time(row.get("update_time"))
-            turnover = _f(row.get("turnover"))
+            price = _f(fields[3])
+            if price is None or price <= 0:
+                continue
             out[symbol] = Quote(
                 symbol=symbol,
                 price=price,
-                timestamp=ts,
+                timestamp=_parse_sina_time(fields[30], fields[31]),
                 source=self.name,
-                open=_f(row.get("open_price")),
-                high=_f(row.get("high_price")),
-                low=_f(row.get("low_price")),
-                volume=_f(row.get("volume")),
-                amount=turnover / 10000.0 if turnover is not None else None,
-                pre_close=_f(row.get("prev_close_price")) or _f(row.get("pre_close_price")),
-                name=str(row.get("name") or "") or None,
+                open=_f(fields[1]),
+                high=_f(fields[4]),
+                low=_f(fields[5]),
+                volume=_f(fields[8]),
+                amount=_f(fields[9]) / 10000.0 if _f(fields[9]) is not None else None,
+                pre_close=_f(fields[2]),
+                name=fields[0] or None,
             )
         return out
 
@@ -252,19 +239,15 @@ def _parse_tencent_time(raw: str | None) -> int:
         return int(time.time())
 
 
-def _parse_futu_time(raw: Any) -> int:
-    if raw is None:
-        return int(time.time())
-    if isinstance(raw, datetime):
-        dt = raw if raw.tzinfo else raw.replace(tzinfo=TZ)
+def _parse_sina_time(date_text: str | None, time_text: str | None) -> int:
+    try:
+        dt = datetime.strptime(
+            f"{str(date_text).strip()} {str(time_text).strip()}",
+            "%Y-%m-%d %H:%M:%S",
+        ).replace(tzinfo=TZ)
         return int(dt.timestamp())
-    text = str(raw).strip().replace("T", " ")
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y%m%d%H%M%S"):
-        try:
-            return int(datetime.strptime(text, fmt).replace(tzinfo=TZ).timestamp())
-        except ValueError:
-            continue
-    return int(time.time())
+    except (TypeError, ValueError):
+        return int(time.time())
 
 
 class QuoteBridge:
@@ -278,8 +261,6 @@ class QuoteBridge:
         risk_db: int,
         signal_top_n: int,
         providers: list[str],
-        futu_host: str,
-        futu_port: int,
     ) -> None:
         self.quote_db = quote_db
         self.risk_db = risk_db
@@ -308,13 +289,12 @@ class QuoteBridge:
             )
         )
         self._tencent = TencentProvider()
-        self._futu = FutuProvider(futu_host, futu_port)
+        self._sina = SinaProvider()
         self._pg: Any | None = None
         self._last_symbols: list[str] = []
         self._last_status: dict[str, Any] = {}
 
     async def close(self) -> None:
-        self._futu.close()
         if self._pg is not None:
             await self._pg.close()
         if self._risk_redis is not self._quote_redis:
@@ -435,8 +415,8 @@ class QuoteBridge:
     async def _fetch(self, symbols: list[str]) -> tuple[dict[str, Quote], list[str]]:
         errors: list[str] = []
         providers = {
-            "futu": self._futu,
             "tencent": self._tencent,
+            "sina": self._sina,
         }
         for name in self.provider_order:
             provider = providers.get(name)
@@ -519,11 +499,10 @@ async def _run(args: argparse.Namespace) -> int:
         signal_top_n=int(os.getenv("QUOTE_BRIDGE_SIGNAL_TOP_N", "200")),
         providers=[
             item.strip()
-            for item in (args.providers or os.getenv("QUOTE_BRIDGE_PROVIDERS", "futu,tencent")).split(",")
-            if item.strip()
-        ],
-        futu_host=os.getenv("FUTU_HOST", "host.docker.internal"),
-        futu_port=int(os.getenv("FUTU_PORT", "11111")),
+            for item in (args.providers or os.getenv("QUOTE_BRIDGE_PROVIDERS", "tencent,sina")).split(",")
+            if item.strip() in _KNOWN_PROVIDERS
+        ]
+        or list(_KNOWN_PROVIDERS),
     )
     if args.symbols:
         os.environ["QUOTE_BRIDGE_SYMBOLS"] = args.symbols
@@ -569,7 +548,7 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="run one cycle and print status")
     parser.add_argument("--loop", action="store_true", help="run forever (default when no --once)")
     parser.add_argument("--symbols", help="extra comma-separated symbols")
-    parser.add_argument("--providers", help="comma-separated provider order, default futu,tencent")
+    parser.add_argument("--providers", help="comma-separated provider order: tencent,sina")
     args = parser.parse_args()
     return asyncio.run(_run(args))
 
