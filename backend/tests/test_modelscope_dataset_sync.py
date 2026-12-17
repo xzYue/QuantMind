@@ -58,6 +58,7 @@ class _FakeClient:
     tree_pages: list = []
     payloads: dict = {}
     stream_calls: int = 0
+    requests: list = []
 
     def __init__(self, *args, **kwargs):
         pass
@@ -69,6 +70,7 @@ class _FakeClient:
         return False
 
     def get(self, url, params=None):
+        type(self).requests.append(dict(params or {}))
         page = int((params or {}).get("PageNumber", 1))
         return _JsonResp(self.tree_pages[page - 1])
 
@@ -285,6 +287,246 @@ def test_list_remote_files_fetches_remaining_pages_concurrently(monkeypatch):
     )
     assert len(files) == 4
     assert progress[-1] == (5, 5)
+
+
+# ---------------------------------------------------------------------------
+# list_remote_files：tree API 10 万条上限 → Root= 分段枚举
+# ---------------------------------------------------------------------------
+class _RootedFakeClient:
+    """按 (Root, Recursive, PageNumber) 路由的 tree API 假实现。
+
+    routes: {(root, recursive): (TotalCount, [page1_entries, ...])}
+    """
+
+    routes: dict = {}
+    calls: list = []
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, url, params=None):
+        params = params or {}
+        root = params.get("Root") or ""
+        recursive = params.get("Recursive", "true") == "true"
+        page = int(params.get("PageNumber", 1))
+        type(self).calls.append((root, recursive, page))
+        total, pages = type(self).routes.get((root, recursive), (0, []))
+        files = pages[page - 1] if page - 1 < len(pages) else []
+        return _JsonResp({"Code": 200, "Data": {"TotalCount": total, "Files": files}})
+
+
+def _seg_tree(path):
+    return {"Type": "tree", "Path": path, "Name": path.rsplit("/", 1)[-1]}
+
+
+def test_list_remote_files_splits_by_root_when_total_hits_limit(monkeypatch):
+    """全仓 TotalCount 触顶（10 万）时不能只用前 100 页，须按 Root= 分段枚举。"""
+    monkeypatch.setattr(ms, "TREE_PAGE_SIZE", 2)
+    monkeypatch.setattr(ms, "TREE_TOTAL_LIMIT", 5)
+    full_page1 = [
+        _blob("1_kline_data/daily_forward/dt=20260101/data.parquet", b"a"),
+        _seg_tree("1_kline_data/daily_forward"),
+    ]
+    _RootedFakeClient.routes = {
+        ("", True): (5, [full_page1]),  # 触顶：TotalCount=5 == 上限
+        ("", False): (
+            3,
+            [
+                [
+                    _seg_tree("1_kline_data"),
+                    _seg_tree("6_ml_datasets"),
+                    {"Type": "blob", "Path": "README.md", "Size": 1, "Sha256": ""},
+                ]
+            ],
+        ),
+        ("1_kline_data", True): (
+            3,
+            [
+                [
+                    _blob("1_kline_data/daily_forward/dt=20260101/data.parquet", b"a"),
+                    _seg_tree("1_kline_data/daily_forward"),
+                ],
+                [_blob("1_kline_data/daily_forward/dt=20260102/data.parquet", b"bb")],
+            ],
+        ),
+        ("6_ml_datasets", True): (
+            3,
+            [
+                [
+                    _blob("6_ml_datasets/l1_factors/dt=20260101/data.parquet", b"c"),
+                    _seg_tree("6_ml_datasets/l1_factors"),
+                ],
+                [_blob("6_ml_datasets/l1_factors/dt=20260102/data.parquet", b"dd")],
+            ],
+        ),
+    }
+    _RootedFakeClient.calls = []
+    monkeypatch.setattr(ms.httpx, "Client", _RootedFakeClient)
+
+    progress: list[tuple[int, int]] = []
+    files = ms.list_remote_files(
+        endpoint="https://example.test",
+        repo_id="ns/repo",
+        progress_cb=lambda _stage, done, total: progress.append((done, total)),
+    )
+    paths = sorted(f.path for f in files)
+    assert paths == [
+        "1_kline_data/daily_forward/dt=20260101/data.parquet",
+        "1_kline_data/daily_forward/dt=20260102/data.parquet",
+        "6_ml_datasets/l1_factors/dt=20260101/data.parquet",
+        "6_ml_datasets/l1_factors/dt=20260102/data.parquet",
+        "README.md",
+    ]
+    # 被截断的全仓页 2 起不再请求（前 100 页本来就拿不全）
+    assert not [c for c in _RootedFakeClient.calls if c[0] == "" and c[1] and c[2] > 1]
+    # 两个顶层目录都单独枚举过
+    assert ("1_kline_data", True, 1) in _RootedFakeClient.calls
+    assert ("6_ml_datasets", True, 1) in _RootedFakeClient.calls
+    # 数据集分类照常：6_ml_datasets 的 l1_factors 不会因截断丢失
+    l1 = [f for f in files if f.path.startswith("6_ml_datasets")]
+    assert [f.dataset for f in l1] == ["l1_factors", "l1_factors"]
+    # 进度口径与旧路径一致（含 tree 条目）：单调、done<=total、最终到 100%
+    assert progress
+    assert all(done <= total for done, total in progress)
+    assert all(
+        a[0] <= b[0] and a[1] <= b[1]
+        for a, b in zip(progress, progress[1:], strict=False)
+    )
+    assert progress[-1][0] == progress[-1][1] > 0
+
+
+def test_list_remote_files_below_limit_keeps_single_pass(monkeypatch):
+    """未触顶时仍走原全仓递归分页，不发 Recursive=false / Root 请求。"""
+    monkeypatch.setattr(ms, "TREE_PAGE_SIZE", 2)
+    monkeypatch.setattr(ms, "TREE_TOTAL_LIMIT", 100)
+    pages = [
+        {
+            "Code": 200,
+            "Data": {
+                "TotalCount": 3,
+                "Files": [
+                    _blob("1_kline_data/daily_forward/dt=20260101/data.parquet", b"a")
+                ],
+            },
+        },
+        {
+            "Code": 200,
+            "Data": {
+                "TotalCount": 3,
+                "Files": [
+                    _blob("1_kline_data/daily_forward/dt=20260102/data.parquet", b"bb"),
+                    _blob("3_financial_data/income/000001.SZ.parquet", b"ccc"),
+                ],
+            },
+        },
+    ]
+    _FakeClient.tree_pages = pages
+    _FakeClient.payloads = {}
+    _FakeClient.requests = []
+    monkeypatch.setattr(ms.httpx, "Client", _FakeClient)
+    files = ms.list_remote_files(endpoint="https://example.test", repo_id="ns/repo")
+    assert sorted(f.path for f in files) == [
+        "1_kline_data/daily_forward/dt=20260101/data.parquet",
+        "1_kline_data/daily_forward/dt=20260102/data.parquet",
+        "3_financial_data/income/000001.SZ.parquet",
+    ]
+    # 未触顶时不得带 Root，也不得降级为 Recursive=false
+    assert [r["PageNumber"] for r in _FakeClient.requests] == [1, 2]
+    assert all(
+        r.get("Recursive") == "true" and "Root" not in r for r in _FakeClient.requests
+    )
+
+
+def _deeper_split_routes():
+    return {
+        ("", True): (4, [[_seg_tree("6_ml_datasets"), _blob("README.md", b"r")]]),
+        ("", False): (2, [[_seg_tree("6_ml_datasets"), _blob("README.md", b"r")]]),
+        ("6_ml_datasets", True): (4, [[_seg_tree("6_ml_datasets/l1_factors")]]),
+        ("6_ml_datasets", False): (
+            3,
+            [
+                [
+                    _seg_tree("6_ml_datasets/l1_factors"),
+                    _seg_tree("6_ml_datasets/etf_factors"),
+                    _blob("6_ml_datasets/index.json", b"i"),
+                ]
+            ],
+        ),
+        ("6_ml_datasets/l1_factors", True): (
+            2,
+            [
+                [
+                    _blob("6_ml_datasets/l1_factors/dt=20260101/data.parquet", b"a"),
+                    _blob("6_ml_datasets/l1_factors/dt=20260102/data.parquet", b"bb"),
+                ]
+            ],
+        ),
+        ("6_ml_datasets/etf_factors", True): (
+            1,
+            [
+                [
+                    _blob("6_ml_datasets/etf_factors/dt=20260101/data.parquet", b"c"),
+                ]
+            ],
+        ),
+    }
+
+
+def test_list_remote_files_root_segment_capped_splits_deeper(monkeypatch):
+    """子树本身也触顶时，继续按它的直接子目录下钻（不只拆一层）。"""
+    monkeypatch.setattr(ms, "TREE_PAGE_SIZE", 2)
+    monkeypatch.setattr(ms, "TREE_TOTAL_LIMIT", 4)
+    _RootedFakeClient.routes = _deeper_split_routes()
+    _RootedFakeClient.calls = []
+    monkeypatch.setattr(ms.httpx, "Client", _RootedFakeClient)
+    files = ms.list_remote_files(endpoint="https://example.test", repo_id="ns/repo")
+    assert sorted(f.path for f in files) == [
+        "6_ml_datasets/etf_factors/dt=20260101/data.parquet",
+        "6_ml_datasets/index.json",
+        "6_ml_datasets/l1_factors/dt=20260101/data.parquet",
+        "6_ml_datasets/l1_factors/dt=20260102/data.parquet",
+        "README.md",
+    ]
+    assert ("6_ml_datasets/l1_factors", True, 1) in _RootedFakeClient.calls
+    assert ("6_ml_datasets/etf_factors", True, 1) in _RootedFakeClient.calls
+
+
+def test_list_remote_files_root_split_stops_when_cancelled(monkeypatch):
+    """子树下钻过程中取消后，不得再为剩余子目录发请求。"""
+    monkeypatch.setattr(ms, "TREE_PAGE_SIZE", 2)
+    monkeypatch.setattr(ms, "TREE_TOTAL_LIMIT", 4)
+    _RootedFakeClient.routes = _deeper_split_routes()
+    _RootedFakeClient.calls = []
+    cancel = {"flag": False}
+
+    class _CancellingClient(_RootedFakeClient):
+        def get(self, url, params=None):
+            resp = super().get(url, params)
+            # 第 4 次请求 = 6_ml_datasets 的 Recursive=false 直接子项那页
+            if len(_RootedFakeClient.calls) >= 4:
+                cancel["flag"] = True
+            return resp
+
+    monkeypatch.setattr(ms.httpx, "Client", _CancellingClient)
+    files = ms.list_remote_files(
+        endpoint="https://example.test",
+        repo_id="ns/repo",
+        should_cancel=lambda: cancel["flag"],
+    )
+    assert len(_RootedFakeClient.calls) == 4
+    assert _RootedFakeClient.calls[-1] == ("6_ml_datasets", False, 1)
+    # 取消后不得再为 l1_factors / etf_factors 发请求
+    assert not any(c[0].startswith("6_ml_datasets/") for c in _RootedFakeClient.calls)
+    assert sorted(f.path for f in files) == [
+        "6_ml_datasets/index.json",
+        "README.md",
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -42,6 +42,9 @@ DEFAULT_REPO_ID = "qusong0627/LightGBM_Alpha300"
 DEFAULT_REVISION = "master"
 
 TREE_PAGE_SIZE = 1000
+# ModelScope tree API 的 TotalCount 上限：到 100000 后第 101 页起返回空列表，
+# 排序靠后的子树会被静默漏掉 → 触顶时必须按顶层目录 Root= 分段枚举。
+TREE_TOTAL_LIMIT = 100_000
 TREE_WORKERS = 6
 DEFAULT_WORKERS = 6
 DOWNLOAD_RETRIES = 3
@@ -132,22 +135,49 @@ def _file_url(endpoint: str, repo_id: str, revision: str, rel_path: str) -> str:
     )
 
 
+def _entry_to_remote(ent: dict[str, Any]) -> RemoteFile | None:
+    """把一个 tree 条目转成 RemoteFile；非 blob 或无路径的条目返回 None。"""
+    if ent.get("Type") != "blob":
+        return None
+    raw_path = ent.get("Path") or ent.get("Name") or ""
+    if not raw_path:
+        return None
+    dataset, layout = _classify(raw_path)
+    return RemoteFile(
+        path=raw_path,
+        size=int(ent.get("Size") or 0),
+        sha256=(ent.get("Sha256") or "").lower(),
+        dataset=dataset,
+        layout=layout,
+    )
+
+
 def _fetch_tree_page(
-    client: httpx.Client, url: str, revision: str, page: int
+    client: httpx.Client,
+    url: str,
+    revision: str,
+    page: int,
+    *,
+    recursive: bool = True,
+    root: str | None = None,
 ) -> tuple[list[dict[str, Any]], int | None]:
-    """拉取单页 tree；失败重试，返回 (entries, TotalCount)。"""
+    """拉取单页 tree；失败重试，返回 (entries, TotalCount)。
+
+    recursive=False 只列 root 的直接子项；root 对应 API 的 Root 参数，
+    用来单独枚举某个子树（省略即整个仓库）。
+    """
     last_exc: Exception | None = None
     for attempt in range(DOWNLOAD_RETRIES):
         try:
-            resp = client.get(
-                url,
-                params={
-                    "Revision": revision,
-                    "Recursive": "true",
-                    "PageNumber": page,
-                    "PageSize": TREE_PAGE_SIZE,
-                },
-            )
+            params: dict[str, Any] = {
+                "Revision": revision,
+                "Recursive": "true" if recursive else "false",
+                "PageNumber": page,
+                "PageSize": TREE_PAGE_SIZE,
+            }
+            if root:
+                params["Root"] = root
+            resp = client.get(url, params=params)
             resp.raise_for_status()
             body = resp.json()
             if body.get("Code") != 200:
@@ -178,7 +208,10 @@ def list_remote_files(
     """分页枚举魔搭仓库全部 blob（递归），返回带 sha256/size 的清单。
 
     首屏拿到 TotalCount 后，其余页并发拉取（默认 6 路）：远端 10 万条
-    清单约 106 页，串行按单页 0.2~0.6s 要 30~60s，并发后通常 5~10s。
+    清单约 100 页，串行按单页 0.2~0.6s 要 30~60s，并发后通常 5~10s。
+    tree API 的 TotalCount 有 100000 上限（第 101 页起返回空），触顶时
+    改用 Root= 按顶层目录分段枚举（见 _list_remote_files_by_root），
+    否则排序靠后的数据集会被静默漏掉。
     """
     ep = (endpoint or _endpoint()).rstrip("/")
     repo = repo_id or _repo_id()
@@ -193,25 +226,30 @@ def list_remote_files(
         nonlocal seen_entries
         seen_entries += len(entries)
         for ent in entries:
-            if ent.get("Type") != "blob":
-                continue
-            raw_path = ent.get("Path") or ent.get("Name") or ""
-            if not raw_path:
-                continue
-            dataset, layout = _classify(raw_path)
-            files[raw_path] = RemoteFile(
-                path=raw_path,
-                size=int(ent.get("Size") or 0),
-                sha256=(ent.get("Sha256") or "").lower(),
-                dataset=dataset,
-                layout=layout,
-            )
+            rf = _entry_to_remote(ent)
+            if rf is not None:
+                files[rf.path] = rf
 
     timeout = httpx.Timeout(30.0, read=120.0)
     with httpx.Client(
         follow_redirects=True, timeout=timeout, headers=_headers()
     ) as client:
         entries, total = _fetch_tree_page(client, url, rev, 1)
+        if total is not None and total >= TREE_TOTAL_LIMIT:
+            # 全仓 TotalCount 撞到 10 万上限（第 101 页起返回空）：不能只信前
+            # 100 页，否则排序靠后的子树被静默漏掉 → 按顶层目录 Root= 分段枚举
+            log.warning(
+                "[MODELSCOPE] 全仓 tree 的 TotalCount=%s 达上限 %d，改用 Root= 分段枚举",
+                total,
+                TREE_TOTAL_LIMIT,
+            )
+            return _list_remote_files_by_root(
+                client,
+                url,
+                rev,
+                should_cancel=should_cancel,
+                progress_cb=progress_cb,
+            )
         _absorb(entries)
         page = 1
         if progress_cb:
@@ -252,6 +290,161 @@ def list_remote_files(
                     )
 
     log.info("[MODELSCOPE] 枚举 %d 个文件（%d 页）", len(files), page)
+    return list(files.values())
+
+
+def _list_child_entries(
+    client: httpx.Client,
+    url: str,
+    rev: str,
+    root: str | None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Recursive=false 列出 root 的直接子项（tree 子目录 + blob 文件）。
+
+    返回 (entries, 请求页数)。用于 tree API 触顶后的分层枚举。
+    """
+    entries: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        if should_cancel is not None and should_cancel():
+            break
+        page_entries, total = _fetch_tree_page(
+            client, url, rev, page, recursive=False, root=root
+        )
+        entries.extend(page_entries)
+        if not page_entries:
+            break
+        if total is not None:
+            if page * TREE_PAGE_SIZE >= total:
+                break
+        elif len(page_entries) < TREE_PAGE_SIZE:
+            break
+        page += 1
+    return entries, page
+
+
+def _list_remote_files_by_root(
+    client: httpx.Client,
+    url: str,
+    rev: str,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+    progress_cb: Callable[..., None] | None = None,
+) -> list[RemoteFile]:
+    """tree API 触顶（TotalCount >= TREE_TOTAL_LIMIT）时的分段枚举。
+
+    先 Recursive=false 列出仓库根的直接子项，再对每个 tree 子目录用
+    Root=<路径> 递归分页枚举；某个子树自身也触顶时，继续拆它的直接
+    子目录下钻。结果与全仓递归枚举等价（同 path 去重）。
+    """
+    files: dict[str, RemoteFile] = {}
+    # 第 1 页（全仓）已在调用方请求过。total/seen 都按 tree 条目计（与旧路径
+    # 的 TotalCount / seen_entries 口径一致），进度才能收敛到 100%。
+    state = {"pages": 1, "total": 0, "seen": 0}
+
+    def _absorb(entries: list[dict[str, Any]]) -> None:
+        state["seen"] += len(entries)
+        for ent in entries:
+            rf = _entry_to_remote(ent)
+            if rf is not None:
+                files[rf.path] = rf
+
+    def _announce() -> None:
+        if progress_cb:
+            progress_cb(
+                "enumerate", done=state["seen"], total=state["total"] or state["seen"]
+            )
+
+    def _cancelled() -> bool:
+        return should_cancel is not None and should_cancel()
+
+    def _scope(root: str) -> None:
+        if _cancelled():
+            return
+        entries, total = _fetch_tree_page(client, url, rev, 1, root=root)
+        state["pages"] += 1
+        if total is not None and total >= TREE_TOTAL_LIMIT:
+            # 该子树也触顶：拆直接子目录——blob 直接收，tree 继续下钻
+            children, child_pages = _list_child_entries(
+                client, url, rev, root, should_cancel
+            )
+            state["pages"] += child_pages
+            # 直接子项（tree/blob）也计入 total，否则 done 会超过 total
+            state["total"] += len(children)
+            _absorb(children)
+            _announce()
+            for ent in children:
+                if ent.get("Type") != "tree":
+                    continue
+                if _cancelled():
+                    break
+                child = ent.get("Path") or ent.get("Name") or ""
+                if child:
+                    _scope(child)
+            return
+        if total is not None:
+            state["total"] += total
+        _absorb(entries)
+        _announce()
+        fetched = len(entries)
+        if total is not None and total > TREE_PAGE_SIZE and entries:
+            n_pages = (total + TREE_PAGE_SIZE - 1) // TREE_PAGE_SIZE
+            state["pages"] += n_pages - 1
+            page_numbers = list(range(2, n_pages + 1))
+            with ThreadPoolExecutor(
+                max_workers=min(_tree_workers(), len(page_numbers))
+            ) as pool:
+                futures = {
+                    pool.submit(_fetch_tree_page, client, url, rev, p, root=root): p
+                    for p in page_numbers
+                }
+                for fut in as_completed(futures):
+                    if should_cancel is not None and should_cancel():
+                        for pending in futures:
+                            pending.cancel()
+                        break
+                    page_entries, _page_total = fut.result()
+                    _absorb(page_entries)
+                    _announce()
+        else:
+            page = 1
+            while entries and (total is None or fetched < total):
+                if should_cancel is not None and should_cancel():
+                    break
+                page += 1
+                state["pages"] += 1
+                entries, page_total = _fetch_tree_page(
+                    client, url, rev, page, root=root
+                )
+                if total is None:
+                    total = page_total
+                fetched += len(entries)
+                _absorb(entries)
+                _announce()
+
+    top_entries, top_pages = _list_child_entries(client, url, rev, None, should_cancel)
+    state["pages"] += top_pages
+    _absorb(top_entries)
+    state["total"] += len(top_entries)
+    _announce()
+    roots = [
+        ent.get("Path") or ent.get("Name") or ""
+        for ent in top_entries
+        if ent.get("Type") == "tree"
+    ]
+    roots = [r for r in roots if r]
+    for root in roots:
+        if should_cancel is not None and should_cancel():
+            break
+        _scope(root)
+
+    log.info(
+        "[MODELSCOPE] 枚举 %d 个文件（%d 页，Root 分段 %d 个顶层目录）",
+        len(files),
+        state["pages"],
+        len(roots),
+    )
     return list(files.values())
 
 
